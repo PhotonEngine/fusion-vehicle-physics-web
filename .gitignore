@@ -1,0 +1,9 @@
+# The web build output
+sim/target/
+web/pkg/
+# The Fusion Web packages (npm install).
+node_modules/
+# The itch.io package (tools/package/itch.ps1).
+/dist/
+
+references/

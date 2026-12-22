@@ -1,0 +1,1011 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Vehicle physics sandbox</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; }
+    canvas { display: block; }
+    #hud {
+      position: absolute; top: 8px; left: 8px; padding: 6px 10px; white-space: pre;
+      font: 13px monospace; color: #fff; background: rgba(0, 0, 0, 0.5);
+    }
+    #online { position: absolute; top: 8px; right: 8px; font: 13px monospace; }
+  </style>
+</head>
+<body>
+  <div id="hud"></div>
+  <div id="online"><select id="region" title="region"><option value="">best</option></select> <button id="play">Play Online</button></div>
+  <!-- three.js's addons import it by name: one copy of three.js for the page and the addons. The Fusion Web packages
+       (npm install) import each other by name too; each finds its .wasm next to its own file. -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./three.module.js",
+        "@photonengine/fusion-web": "./node_modules/@photonengine/fusion-web/dist/index.js",
+        "@photonengine/fusion-core": "./node_modules/@photonengine/fusion-core/dist/index.js",
+        "@photonengine/fusion-core/integration": "./node_modules/@photonengine/fusion-core/dist/integration.js",
+        "@photonengine/realtime-core": "./node_modules/@photonengine/realtime-core/dist/index.js"
+      }
+    }
+  </script>
+  <script type="module">
+    import * as THREE from 'three';
+    import { GLTFLoader } from './addons/loaders/GLTFLoader.js';
+    import init, { Sim, VehicleSetup } from './pkg/sim.js';
+    import { hatch } from './hatch.js';
+    import { coupe } from './coupe.js';
+    import { muscle } from './muscle.js';
+    import { carSound, worstSlip } from './sound.js';
+    import { checkAppId, goOffline, goOnline, isConnecting, isOnline, listRegions, placeRemotes, remoteSound, status, statesReceived,
+      switchedCar, teleported, vehicleRemoved } from './net.js';
+
+    // A VehicleSetup filled from a prefab (see hatch.js): every value set by its name, a group's setter for each
+    // group. The crate refuses a name, count or value it does not take; the error says where in the prefab.
+    function vehicleSetup(prefab) {
+      const setup = new VehicleSetup();
+      const set = (where, values, setter, nested = []) => {
+        for (const [name, value] of Object.entries(values)) {
+          if (nested.includes(name)) continue;
+          try {
+            setter(name, [value].flat());
+          } catch (e) {
+            throw new Error(`${where}.${name}: ${e}`);
+          }
+        }
+      };
+      const { body = {}, suspension = {}, drivetrain, assists } = prefab;
+      set('body', body, (n, v) => setup.set_body(n, v), ['hull']);
+      for (const box of body.hull ?? []) {
+        const i = setup.add_hull_box();
+        set(`body.hull[${i}]`, box, (n, v) => setup.set_hull_box(i, n, v));
+      }
+      set('suspension', suspension, (n, v) => setup.set_suspension(n, v), ['axles', 'aero_elements']);
+      for (const axle of suspension.axles ?? []) {
+        const i = setup.add_axle();
+        set(`suspension.axles[${i}]`, axle, (n, v) => setup.set_axle(i, n, v));
+      }
+      for (const { label = '', ...element } of suspension.aero_elements ?? []) {
+        const i = setup.add_aero_element(label);
+        set(`suspension.aero_elements[${i}]`, element, (n, v) => setup.set_aero_element(i, n, v));
+      }
+      if (drivetrain) {
+        setup.add_drivetrain();
+        set('drivetrain', drivetrain, (n, v) => setup.set_drivetrain(n, v), ['engine', 'axles']);
+        if (drivetrain.engine) {
+          setup.add_engine();
+          set('drivetrain.engine', drivetrain.engine, (n, v) => setup.set_engine(n, v));
+        }
+        for (const drive of drivetrain.axles ?? []) {
+          const i = setup.add_axle_drive();
+          set(`drivetrain.axles[${i}]`, drive, (n, v) => setup.set_axle_drive(i, n, v));
+        }
+      }
+      if (assists) {
+        setup.add_assists();
+        set('assists', assists, (n, v) => setup.set_assists(n, v));
+      }
+      return setup;
+    }
+
+    await init();
+    const sim = new Sim();
+
+    // The track (simple-track.glb: Y up, metres). It is drawn as loaded, and
+    // its colliders are built from the same meshes, each placed by its node's transform: the road and the ground as
+    // triangle meshes with their surface kind (1 asphalt, 3 grass), each distance-board piece as a box the size of its
+    // mesh. The start/finish strip and the rubber have none.
+    const track = (await new GLTFLoader().loadAsync('./simple-track.glb')).scene;
+    track.updateMatrixWorld(true);
+    const surfaceKinds = { road_asphalt: 1, ground_grass: 3 };
+    const at = new THREE.Vector3();
+    const turn = new THREE.Quaternion();
+    const scale = new THREE.Vector3();
+    const buildStart = performance.now();
+    track.traverse((mesh) => {
+      if (!mesh.isMesh) return;
+      const { name, geometry } = mesh;
+      mesh.matrixWorld.decompose(at, turn, scale);
+      if (name in surfaceKinds) {
+        const indices = Uint32Array.from(geometry.index.array);
+        sim.add_mesh_collider(geometry.attributes.position.array, indices, surfaceKinds[name], ...at, ...turn, ...scale);
+      } else if (name.includes('_DistanceBoards_')) {
+        geometry.computeBoundingBox();
+        const half = geometry.boundingBox.getSize(new THREE.Vector3()).multiply(scale).multiplyScalar(0.5);
+        const centre = geometry.boundingBox.getCenter(new THREE.Vector3()).applyMatrix4(mesh.matrixWorld);
+        sim.add_box_collider(...half, ...centre, ...turn);
+      }
+    });
+    const buildMs = performance.now() - buildStart;
+
+    // The cars V switches between, in this order: the hatch, the Bavarian 333 and the muscle car. Their setups are
+    // kept: a switch and the other players' cars are made from them. `kind` is which one is driven.
+    const prefabs = [hatch, coupe, muscle];
+    const setups = prefabs.map(vehicleSetup);
+    let kind = 0;
+
+    // The hatch on the grid's first slot: on the start straight 6 m behind the start/finish line, wheels 0.1 m above
+    // the road (y 0.5355), facing +X, the way the track runs (a quarter turn right, about -Y). Each page load moves it
+    // a random 0 to 200 m behind that slot (-X) and 0 to 5 m to its right (+Z), same heading, so two players rarely
+    // start in one place (going online keeps the car where it is). All of that lies on the start straight's asphalt,
+    // flat at y 0.5355: the straight runs from x -140, the road from z 73.2 to 86.8, and no board is within 11 m.
+    // That start is where R puts the car back, at the height of the car driven then (clearance). `car` is its index in
+    // the Sim, which a switch or another player's car leaving changes.
+    const startBack = 200 * Math.random();
+    const startRight = 5 * Math.random();
+    // How high the body's origin goes over the ground for the driven car's wheels to hang 0.1 m clear of it at full
+    // droop: its lowest wheel bottom is wheel_radius less height_y under the body (hatch 0.6020, Bavarian 0.5919,
+    // muscle 0.6981).
+    const clearance = () => 0.1 + Math.max(...prefabs[kind].suspension.axles.map((a) => a.wheel_radius - a.height_y));
+    const start = () => [86.5 - startBack, 0.5355 + clearance(), 77.5 + startRight, 0, -Math.SQRT1_2, 0, Math.SQRT1_2];
+    // The car this player drives, the one of `kind`, added at `pose`: its tires heat and cool, their pressure following
+    // the temperature, and wear as it drives, and a reset (place) puts them back to their start state. The other
+    // players' copies take them from what arrives (net.js).
+    function addCar(...pose) {
+      const v = sim.add_vehicle(setups[kind], ...pose);
+      sim.set_vehicle_tire_temperature_auto(v, true);
+      sim.set_vehicle_tire_wear_auto(v, true);
+      return v;
+    }
+    let car = addCar(...start());
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    // A clear look. Its tone mapping: a Filmic curve (exposure 1, white 1), then the environment's adjustments
+    // (contrast 1.08, saturation 1.1) on the sRGB-encoded colour, as three.js's custom tone mapping. It
+    // returns linear light, which the output encodes to sRGB again.
+    const noCustomToneMapping = 'vec3 CustomToneMapping( vec3 color ) { return color; }';
+    if (!THREE.ShaderChunk.tonemapping_pars_fragment.includes(noCustomToneMapping)) {
+      throw new Error('three.js has no CustomToneMapping to replace');
+    }
+    THREE.ShaderChunk.tonemapping_pars_fragment = THREE.ShaderChunk.tonemapping_pars_fragment.replace(
+      noCustomToneMapping,
+      /* glsl */ `
+      vec3 CustomToneMapping( vec3 color ) {
+        color = max( color * toneMappingExposure, 0.0 );
+        // Hable's curve with an exposure bias of 2 in A and B, over its value at white 1.
+        vec3 c = ( color * ( 0.88 * color + 0.06 ) + 0.002 ) / ( color * ( 0.88 * color + 0.6 ) + 0.06 ) - 0.01 / 0.3;
+        c = max( c / 0.5783550, 0.0 );
+        vec3 s = mix( 1.055 * pow( c, vec3( 1.0 / 2.4 ) ) - 0.055, 12.92 * c, vec3( lessThanEqual( c, vec3( 0.0031308 ) ) ) );
+        s = mix( vec3( 0.5 ), s, 1.08 );
+        s = mix( vec3( ( s.r + s.g + s.b ) * 0.33333 ), s, 1.1 );
+        s = clamp( s, 0.0, 1.0 );
+        return mix( pow( ( s + 0.055 ) / 1.055, vec3( 2.4 ) ), s / 12.92, vec3( lessThanEqual( s, vec3( 0.04045 ) ) ) );
+      }`,
+    );
+    renderer.toneMapping = THREE.CustomToneMapping;
+    renderer.shadowMap.enabled = true;
+
+    // Sized for the track: the ground is 600 m across and the lap about a kilometre, so the far plane takes in all of
+    // it from anywhere on it, and the fog thickens over hundreds of metres. The near plane keeps the depth fine
+    // enough far away for the road 5 cm over the ground and the rubber 4 cm over the road.
+    const scene = new THREE.Scene();
+    const srgb = (r, g, b) => new THREE.Color().setRGB(r, g, b, THREE.SRGBColorSpace);
+
+    // The sun: toward 12° up, turned 30° from +Z toward +X, its colour (1, 0.74, 0.48), energy 2.6. A diffuse of
+    // albedo * energy * N.L is three.js's albedo / pi * intensity * N.L, so the intensity is 2.6 pi.
+    const sunDirection = new THREE.Vector3(0.4890738, 0.2079117, 0.8471006).normalize();
+    const sunColor = srgb(1, 0.74, 0.48);
+    const sun = new THREE.DirectionalLight(sunColor, 2.6 * Math.PI);
+
+    // The sky, a procedural sky: a gradient from the horizon up and one down to the ground's colour, and the sun's
+    // glow, its colour times its energy, fading out over 30°. Drawn behind everything (a box around the camera, at the
+    // far plane), with the environment's fog on it at 0.2 (its sky affect).
+    const skyMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        skyTop: { value: srgb(0.22, 0.42, 0.75) },
+        skyHorizon: { value: srgb(1, 0.74, 0.5) },
+        groundBottom: { value: srgb(0.2, 0.169, 0.133) },
+        groundHorizon: { value: srgb(1, 0.74, 0.5) },
+        sunDirection: { value: sunDirection },
+        sunLight: { value: sunColor.clone().multiplyScalar(2.6) },
+        fogLight: { value: srgb(0.95, 0.75, 0.55) },
+        fogSkyAffect: { value: 0 },
+      },
+      side: THREE.BackSide,
+      depthTest: false,
+      depthWrite: false,
+      dithering: true,
+      vertexShader: /* glsl */ `
+        varying vec3 vDirection;
+        void main() {
+          vDirection = position;
+          vec4 clip = projectionMatrix * vec4( ( viewMatrix * vec4( position, 0.0 ) ).xyz, 1.0 );
+          gl_Position = clip.xyww;
+        }`,
+      fragmentShader: /* glsl */ `
+        uniform vec3 skyTop;
+        uniform vec3 skyHorizon;
+        uniform vec3 groundBottom;
+        uniform vec3 groundHorizon;
+        uniform vec3 sunDirection;
+        uniform vec3 sunLight;
+        uniform vec3 fogLight;
+        uniform float fogSkyAffect;
+        varying vec3 vDirection;
+        #include <common>
+        #include <dithering_pars_fragment>
+        const float SKY_CURVE = 0.12;
+        const float GROUND_CURVE = 0.02;
+        const float SUN_CURVE = 0.12;
+        const float SUN_ANGLE_MAX = 0.5235988;
+        const float FOG_AERIAL_PERSPECTIVE = 0.5;
+        const float FOG_SUN_SCATTER = 0.25;
+        void main() {
+          vec3 eye = normalize( vDirection );
+          float vAngle = acos( clamp( eye.y, -1.0, 1.0 ) );
+          float c = 1.0 - vAngle / ( PI * 0.5 );
+          vec3 sky = mix( skyHorizon, skyTop, clamp( 1.0 - pow( 1.0 - c, 1.0 / SKY_CURVE ), 0.0, 1.0 ) );
+          float sunAngle = acos( clamp( dot( sunDirection, eye ), -1.0, 1.0 ) );
+          if ( sunAngle < SUN_ANGLE_MAX ) {
+            float c2 = sunAngle / SUN_ANGLE_MAX;
+            sky = mix( sunLight, sky, clamp( 1.0 - pow( 1.0 - c2, 1.0 / SUN_CURVE ), 0.0, 1.0 ) );
+          }
+          c = ( vAngle - PI * 0.5 ) / ( PI * 0.5 );
+          vec3 ground = mix( groundHorizon, groundBottom, clamp( 1.0 - pow( 1.0 - c, 1.0 / GROUND_CURVE ), 0.0, 1.0 ) );
+          vec3 color = mix( ground, sky, step( 0.0, eye.y ) );
+          vec3 fog = mix( fogLight, color, FOG_AERIAL_PERSPECTIVE )
+              + sunLight * FOG_SUN_SCATTER * pow( max( dot( eye, sunDirection ), 0.0 ), 8.0 );
+          gl_FragColor = vec4( mix( color, fog, fogSkyAffect ), 1.0 );
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+          #include <dithering_fragment>
+        }`,
+    });
+    const sky = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), skyMaterial);
+    sky.frustumCulled = false;
+    sky.renderOrder = -1;
+
+    // The ambient light: half of it from the sky and half the ambient colour (0.5, 0.62, 1), both at energy 0.5, and
+    // the reflections are the sky's. The sky's part is an environment made from the sky without its fog, at 0.25; the
+    // colour's part an ambient light at 0.25 pi (three.js divides its ambient light by pi, as its sun's).
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    scene.environment = pmrem.fromScene(new THREE.Scene().add(sky)).texture;
+    pmrem.dispose();
+    scene.environmentIntensity = 0.25;
+    skyMaterial.uniforms.fogSkyAffect.value = 0.2;
+    scene.add(sky, new THREE.AmbientLight(srgb(0.5, 0.62, 1), 0.25 * Math.PI));
+
+    // The fog: three.js's FogExp2, 1 - exp(-(k d)^2), with k = sqrt(0.0008 / 400), is 1 - exp(-0.0008 d) at 400 m
+    // (27 %), thinner nearer, thicker farther. three.js mixes the fog in after tone mapping, so its colour is the shown
+    // one: the fog colour half mixed with the horizon's (an aerial perspective of 0.5), tone mapped and adjusted as
+    // above.
+    scene.fog = new THREE.FogExp2(0xffe3a7, Math.sqrt(0.0008 / 400));
+
+    // The sun's shadow: the car (see the car below) and the distance boards cast, the track receives. One 2048 x 2048
+    // map over 80 m x 80 m (4 cm a texel), centred 24 m ahead of the camera, moved in whole texels so its edges do not
+    // shimmer.
+    const shadowHalf = 40;
+    const shadowTexel = (2 * shadowHalf) / 2048;
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    Object.assign(sun.shadow.camera, { left: -shadowHalf, right: shadowHalf, top: shadowHalf, bottom: -shadowHalf, near: 1, far: 200 });
+    sun.shadow.camera.updateProjectionMatrix();
+    sun.shadow.bias = -0.0002;
+    sun.shadow.normalBias = 0.05;
+    scene.add(sun, sun.target);
+    track.traverse((mesh) => {
+      mesh.receiveShadow = true;
+      mesh.castShadow = mesh.isMesh && mesh.name.includes('_DistanceBoards_');
+      // The ground has no normals in the file (its vertices are shared), so the loader flat-shades it. The shadow's
+      // normal bias needs them, so they are computed here; the material stays flat-shaded.
+      if (mesh.name === 'ground_grass') mesh.geometry.computeVertexNormals();
+    });
+    // The shadow camera's axes: it looks down -sunDirection with +Y up.
+    const shadowX = new THREE.Vector3(0, 1, 0).cross(sunDirection).normalize();
+    const shadowY = sunDirection.clone().cross(shadowX);
+    const shadowAt = new THREE.Vector3();
+    scene.onBeforeRender = (_renderer, _scene, view) => {
+      view.getWorldDirection(shadowAt).setY(0).normalize().multiplyScalar(0.6 * shadowHalf).add(view.position);
+      const x = Math.round(shadowAt.dot(shadowX) / shadowTexel) * shadowTexel;
+      const y = Math.round(shadowAt.dot(shadowY) / shadowTexel) * shadowTexel;
+      sun.target.position.copy(sunDirection).multiplyScalar(shadowAt.dot(sunDirection));
+      sun.target.position.addScaledVector(shadowX, x).addScaledVector(shadowY, y);
+      sun.position.copy(sun.target.position).addScaledVector(sunDirection, 100);
+      sun.updateMatrixWorld();
+      sun.target.updateMatrixWorld();
+    };
+
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.5, 1000);
+
+    // The rubber along the racing line, which the .glb carries as a mesh but not as a look: matte black over the road
+    // with alpha = darkness * intensity (vertex colour red) * a feather across the strip (green) * streaks along it,
+    // from value noise over cells of the first UV set (metres across, cells along) that repeats every lap (the second
+    // UV set's x).
+    const rubber = new THREE.ShaderMaterial({
+      uniforms: {
+        ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog),
+        darkness: { value: 0.4 },
+        core: { value: 0.14 },
+        streaks: { value: 0.5 },
+      },
+      vertexColors: true,
+      transparent: true,
+      depthWrite: false,
+      fog: true,
+      vertexShader: /* glsl */ `
+        attribute vec2 uv1;
+        varying vec2 vUv;
+        varying vec2 vUv1;
+        varying vec2 vRedGreen;
+        #include <fog_pars_vertex>
+        void main() {
+          vUv = uv;
+          vUv1 = uv1;
+          vRedGreen = color.rg;
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          gl_Position = projectionMatrix * mvPosition;
+          #include <fog_vertex>
+        }`,
+      fragmentShader: /* glsl */ `
+        uniform float darkness;
+        uniform float core;
+        uniform float streaks;
+        varying vec2 vUv;
+        varying vec2 vUv1;
+        varying vec2 vRedGreen;
+        #include <fog_pars_fragment>
+        // Streak cells across the line, metres.
+        const float STREAK_WIDTH = 0.8;
+        const float STREAK_WIDTH_FINE = 0.35;
+        uint rubberHash(ivec2 cell) {
+          uint x = uint(cell.x) * 1597334677u ^ uint(cell.y) * 3812015801u;
+          x ^= x >> 16u;
+          x *= 2146121005u;
+          x ^= x >> 15u;
+          x *= 2221713035u;
+          x ^= x >> 16u;
+          return x;
+        }
+        float rubberCell(int x, int y) {
+          return float(rubberHash(ivec2(x, y)) >> 8u) / 16777215.0;
+        }
+        // Value noise 0..1 that repeats every period cells along x (p.x >= 0).
+        float rubberNoise(vec2 p, int period) {
+          vec2 i = floor(p);
+          vec2 f = p - i;
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          int x0 = int(i.x) % period;
+          int x1 = (int(i.x) + 1) % period;
+          int y = int(i.y);
+          return mix(mix(rubberCell(x0, y), rubberCell(x1, y), u.x), mix(rubberCell(x0, y + 1), rubberCell(x1, y + 1), u.x), u.y);
+        }
+        void main() {
+          int period = int(vUv1.x + 0.5);
+          float n = 0.65 * rubberNoise(vec2(vUv.y, vUv.x / STREAK_WIDTH), period)
+              + 0.35 * rubberNoise(vec2(vUv.y * 3.0 + 17.0, vUv.x / STREAK_WIDTH_FINE + 31.0), period * 3);
+          float streak = smoothstep(0.2, 0.8, n);
+          float feather = 1.0 - smoothstep(core, 1.0, abs(vRedGreen.g * 2.0 - 1.0));
+          float alpha = darkness * vRedGreen.r * feather * mix(1.0, streak, streaks);
+          // three.js blends the tone-mapped, sRGB-encoded colours on the canvas, not linear light before tone mapping.
+          // Taking the share of the road left to the power 0.7 leaves the sunlit road (linear about 0.035) about the
+          // same share of its shown brightness as a blend in linear light would.
+          gl_FragColor = vec4(vec3(0.0), 1.0 - pow(1.0 - alpha, 0.7));
+          #include <colorspace_fragment>
+          #include <fog_fragment>
+        }`,
+    });
+    track.getObjectByName('rubber').material = rubber;
+    scene.add(track);
+
+    // What a frame draws of a vehicle, read after each tick: the body's pose and the wheels' hubs and steers. A frame
+    // draws the blend of the last two ticks' readings, so the picture is up to one tick behind the physics.
+    function readTick(v) {
+      return { pose: sim.vehicle_pose(v), hubs: sim.vehicle_wheel_hubs(v), steers: sim.vehicle_wheel_steers(v) };
+    }
+
+    // Each car's model, in the body's space: a Body and four wheels, FL, FR, RL, RR, each about its own centre with its
+    // axle along X; one of Quaternius's Cars Pack (cars/, converted by tools/car-convert: +Y up, metres, facing -Z as
+    // the physics car), whose wheels the prefab's axles are fitted to. Every one is drawn at the same scale, CAR_SCALE,
+    // its Body moved so its wheel centres are on the prefab's hubs at rest: full droop (height_y) raised by the
+    // spring's static compression, the axle's share of the weight from the centre of mass, less the spring's preload.
+    // If it does not load, the prefab's hull boxes and plain wheels instead.
+    const wheelNames = ['Wheel_FL', 'Wheel_FR', 'Wheel_RL', 'Wheel_RR'];
+    // The pack's cars are small for real ones (the white hatch 3.31 m long): drawn this much larger, they are 3.64 m
+    // (the white hatch), 4.64 m (the light blue sedan) and 4.10 m (the police sedan) long.
+    const CAR_SCALE = 1.1;
+    async function carModel(prefab) {
+      const [front, rear] = prefab.suspension.axles;
+      try {
+        const model = (await new GLTFLoader().loadAsync(prefab.model)).scene;
+        const { mass, center_of_mass: [, , comZ] } = prefab.body;
+        const restY = (axle, other) => axle.height_y + Math.max(0,
+          (mass * 9.81 * (other.offset_z - comZ)) / (other.offset_z - axle.offset_z) / 2 - (axle.spring_preload ?? 0)) / axle.spring_rate;
+        const hubs = [front, front, rear, rear].map((axle, i) =>
+          new THREE.Vector3(i % 2 ? axle.half_track : -axle.half_track, restY(axle, i < 2 ? rear : front), axle.offset_z));
+        const centre = (points) => points.reduce((sum, p) => sum.add(p), new THREE.Vector3()).divideScalar(points.length);
+        const wheels = wheelNames.map((name) => model.getObjectByName(name));
+        for (const wheel of wheels) wheel.scale.setScalar(CAR_SCALE);
+        const body = model.getObjectByName('Body');
+        body.scale.setScalar(CAR_SCALE);
+        body.position.copy(centre(hubs)).sub(centre(wheels.map((wheel) => wheel.position)).multiplyScalar(CAR_SCALE));
+        return model;
+      } catch (e) {
+        console.error(`The car model ${prefab.model} did not load, the car is drawn as boxes:`, e);
+      }
+      const model = new THREE.Group();
+      const paint = new THREE.MeshStandardMaterial({ name: 'Paint', color: 0x3d7ac8 });
+      for (const { size, position } of prefab.body.hull) {
+        const hull = new THREE.Mesh(new THREE.BoxGeometry(...size), paint);
+        hull.position.set(...position);
+        model.add(hull);
+      }
+      const tire = new THREE.MeshStandardMaterial({ color: 0x222222, flatShading: true });
+      const spokePaint = new THREE.MeshStandardMaterial({ color: 0xdddddd });
+      [front, front, rear, rear].forEach(({ wheel_radius: r }, i) => {
+        const wheel = new THREE.Group();
+        wheel.name = wheelNames[i];
+        // Its axle along X; a light spoke shows the spin.
+        const disc = new THREE.Mesh(new THREE.CylinderGeometry(r, r, 0.22, 12), tire);
+        disc.rotation.z = Math.PI / 2;
+        wheel.add(disc);
+        wheel.add(new THREE.Mesh(new THREE.BoxGeometry(0.24, 2 * r * 0.9, 0.08), spokePaint));
+        model.add(wheel);
+      });
+      return model;
+    }
+    const models = await Promise.all(prefabs.map(carModel));
+    for (const model of models) {
+      model.traverse((mesh) => {
+        mesh.castShadow = mesh.receiveShadow = true;
+      });
+    }
+
+    // A car drawn: a copy of its model, with its last two ticks' readings, and its sounds (startSound). Its geometries
+    // and materials are the model's, shared by all the cars of that kind, so removing a car disposes nothing. Every
+    // car, the other players' too, has its own model's paint. One per vehicle, in the Sim's order; `kind` is which car.
+    function carView(v, k) {
+      const body = models[k].clone();
+      scene.add(body);
+      const wheels = wheelNames.map((name) => body.getObjectByName(name));
+      const after = readTick(v);
+      return { kind: k, body, wheels, spins: wheels.map(() => 0), before: after, after, sound: null, soundWanted: null };
+    }
+    const views = [carView(car, kind)];
+    const up = new THREE.Vector3(0, 1, 0);
+    const side = new THREE.Vector3(1, 0, 0);
+    const spinTurn = new THREE.Quaternion();
+
+    // Keys, by physical key: throttle W / Up, brake S / Down, steer A / Left and D / Right, handbrake Space. Pressed is
+    // 1, released 0, with no smoothing.
+    const keys = new Set();
+    const driveKeys = ['KeyW', 'ArrowUp', 'KeyS', 'ArrowDown', 'KeyA', 'ArrowLeft', 'KeyD', 'ArrowRight', 'Space'];
+    window.addEventListener('keydown', (e) => {
+      if (driveKeys.includes(e.code)) {
+        keys.add(e.code);
+        e.preventDefault();
+      }
+    });
+    window.addEventListener('keyup', (e) => keys.delete(e.code));
+    // The releases go elsewhere.
+    window.addEventListener('blur', () => keys.clear());
+    // In an iframe (itch.io) the keys reach the page only while it has the focus: it takes it when it starts and on
+    // every click on it.
+    window.focus();
+    window.addEventListener('pointerdown', () => window.focus());
+    const held = (a, b) => (keys.has(a) || keys.has(b) ? 1 : 0);
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // The camera: behind and above the car along its heading, eased toward that place (`ease` of the way there),
+    // looking at the car.
+    const carAt = new THREE.Vector3();
+    const heading = new THREE.Vector3(0, 0, -1);
+    const forward = new THREE.Vector3();
+    const cameraWant = new THREE.Vector3();
+    function placeCamera(ease) {
+      forward.set(0, 0, -1).applyQuaternion(views[car].body.quaternion).setY(0);
+      if (forward.lengthSq() > 0.01) heading.copy(forward).normalize();
+      cameraWant.copy(carAt).addScaledVector(heading, -7).setY(carAt.y + 2.5);
+      camera.position.lerp(cameraWant, ease);
+      camera.lookAt(carAt.x, carAt.y + 0.8, carAt.z);
+    }
+
+    // The car put at `p` ([x, y, z, qx, qy, qz, qw]) at rest: the Sim clears its velocities, gear, engine, wheels and
+    // tires (reset_vehicle), its drawing and the camera snap there instead of easing over, and so do the other players'
+    // copies of it (teleported).
+    function place(p) {
+      sim.reset_vehicle(car, ...p);
+      teleported();
+      const view = views[car];
+      view.before = view.after = readTick(car);
+      view.body.position.fromArray(p);
+      view.body.quaternion.fromArray(p, 3);
+      carAt.copy(view.body.position);
+      placeCamera(1);
+    }
+
+    // Unflip: the car upright where it is, keeping its heading along the ground (the camera's), its body over the
+    // highest ground under its four wheels as at the start (clearance): its wheels 0.1 m clear, and it drops onto
+    // them. The ground is looked for straight down from 2 m over the body. None under it (off the track): at the
+    // height it is.
+    const groundRay = new THREE.Raycaster();
+    const down = new THREE.Vector3(0, -1, 0);
+    function upright() {
+      const p = sim.vehicle_pose(car);
+      const turn = new THREE.Quaternion().setFromAxisAngle(up, Math.atan2(-heading.x, -heading.z));
+      const above = new THREE.Vector3(p[0], p[1] + 2, p[2]);
+      const hubs = sim.vehicle_wheel_hubs(car);
+      let ground = -Infinity;
+      for (let i = 0; i < hubs.length; i += 3) {
+        groundRay.set(new THREE.Vector3(hubs[i], 0, hubs[i + 2]).applyQuaternion(turn).add(above), down);
+        const hit = groundRay.intersectObject(track)[0];
+        if (hit) ground = Math.max(ground, hit.point.y);
+      }
+      if (ground === -Infinity) ground = p[1] - clearance();
+      return [p[0], ground + clearance(), p[2], ...turn.toArray()];
+    }
+
+    // R puts the car back at this page load's start, F unflips it, V switches to the next car (nextCar, below), T shows
+    // or hides the telemetry panels (showPanel, below); a held key does it once.
+    window.addEventListener('keydown', (e) => {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.code === 'KeyR') place(start());
+      if (e.code === 'KeyF') place(upright());
+      if (e.code === 'KeyV') nextCar();
+      if (e.code === 'KeyT') panelsShown = !panelsShown;
+    });
+
+    // The frame rate really achieved, from the frames' timestamps, over about a second: frames per second, the
+    // longest frame, and the ticks run; and the other players' car states received in that time.
+    let statTime = 0;
+    let statFrames = 0;
+    let statTicks = 0;
+    let statWorst = 0;
+    let statStates = 0;
+    let frameText = 'display  measuring\n\n\n';
+    function countFrame(seconds, ticks) {
+      statTime += seconds;
+      statFrames++;
+      statTicks += ticks;
+      statWorst = Math.max(statWorst, seconds);
+      if (statTime < 1) return;
+      const fps = (statFrames / statTime).toFixed(1).padStart(6);
+      const tps = (statTicks / statTime).toFixed(1).padStart(6);
+      const others = views.length - 1;
+      const states = statesReceived();
+      frameText =
+        `display ${fps} fps, worst frame ${(statWorst * 1000).toFixed(1)} ms\n` +
+        `physics ${tps} ticks/s (rate ${sim.tick_rate().toFixed(0)}), ${(statTicks / statFrames).toFixed(2)} per frame\n` +
+        `others' states ${others ? ((states - statStates) / statTime / others).toFixed(1) : '-'} per car per s\n`;
+      statStates = states;
+      statTime = statFrames = statTicks = statWorst = 0;
+    }
+
+    const hud = document.getElementById('hud');
+    let hudWait = 0;
+    function showHud() {
+      hud.textContent = `${status()}\n` + frameText +
+        `vehicle step ${sim.vehicle_step_us(car).toFixed(1).padStart(6)} µs (avg)\n` +
+        `rapier step  ${sim.world_step_us().toFixed(1).padStart(6)} µs (avg)\n` +
+        `track colliders built in ${buildMs.toFixed(0)} ms\n\n` +
+        'W/Up throttle, S/Down brake (held at a stop: reverse)\nA/D/Left/Right steer, Space handbrake\n' +
+        'R reset to start, F unflip\nV next car\nT telemetry on/off\nKeys do nothing? Click the page';
+    }
+
+    // The telemetry panels, bottom right, T shows or hides them: the tire panel in the corner and the engine panel
+    // (below) right above it, the same size. The tire panel: the driven car from above, front up, one silhouette for
+    // every car. Each wheel is turned to its steer as drawn and coloured by its tire's temperature; outboard of it, its
+    // suspension's compression fills a fixed outline from the bottom, and its tire's pressure and wear are written
+    // beside that. Each panel is a scene of its own, seen by one camera, in metres, drawn by the same renderer into
+    // its place after the main scene (showPanel); their meshes are made once and changed in place.
+    const PANEL_WIDTH = 240;
+    const PANEL_HEIGHT = 216;
+    const PANEL_MARGIN = 8;
+    const PANEL_HALF_X = 3;
+    const PANEL_HALF_Y = (PANEL_HALF_X * PANEL_HEIGHT) / PANEL_WIDTH;
+    const panelScene = new THREE.Scene();
+    const engineScene = new THREE.Scene();
+    const panelCamera = new THREE.OrthographicCamera(-PANEL_HALF_X, PANEL_HALF_X, PANEL_HALF_Y, -PANEL_HALF_Y, 0.1, 10);
+    panelCamera.position.z = 5;
+    const flat = (color, opacity = 1) =>
+      new THREE.MeshBasicMaterial({ color, transparent: opacity < 1, opacity, toneMapped: false });
+    function panelMesh(geometry, material, x, y, z, scene = panelScene) {
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.position.set(x, y, z);
+      scene.add(mesh);
+      return mesh;
+    }
+    function roundedRect(width, length, r) {
+      const [x, y] = [width / 2, length / 2];
+      const shape = new THREE.Shape().moveTo(-x + r, -y).lineTo(x - r, -y).quadraticCurveTo(x, -y, x, -y + r)
+        .lineTo(x, y - r).quadraticCurveTo(x, y, x - r, y).lineTo(-x + r, y).quadraticCurveTo(-x, y, -x, y - r)
+        .lineTo(-x, -y + r).quadraticCurveTo(-x, -y, -x + r, -y);
+      return new THREE.ShapeGeometry(shape);
+    }
+    // Each panel's backdrop, as the HUD's; the body, its glass and its roof.
+    const panelPlane = new THREE.PlaneGeometry(2 * PANEL_HALF_X, 2 * PANEL_HALF_Y);
+    const backdrop = flat(0x000000, 0.5);
+    for (const scene of [panelScene, engineScene]) panelMesh(panelPlane, backdrop, 0, 0, -0.5, scene);
+    panelMesh(roundedRect(1.7, 4.2, 0.45), flat(0x8a9099), 0, 0, 0);
+    panelMesh(roundedRect(1.4, 2.1, 0.3), flat(0x30363e), 0, -0.1, 0.05);
+    panelMesh(roundedRect(1.25, 1.2, 0.2), flat(0x6e747c), 0, -0.3, 0.1);
+    // FL, FR, RL, RR: the wheels, each with its own material for its colour, and outboard of each its suspension's
+    // outline and fill, the fill's base at the outline's bottom.
+    const PANEL_WHEEL = { x: 0.88, y: 1.35, width: 0.3, length: 0.66 };
+    const PANEL_BAR = { x: 1.28, width: 0.16 };
+    const wheelGeometry = new THREE.PlaneGeometry(PANEL_WHEEL.width, PANEL_WHEEL.length);
+    const fillGeometry = new THREE.PlaneGeometry(PANEL_BAR.width, PANEL_WHEEL.length).translate(0, PANEL_WHEEL.length / 2, 0);
+    const fillMaterial = flat(0xffc040);
+    const [bw, bl] = [PANEL_BAR.width / 2, PANEL_WHEEL.length / 2];
+    const outlineGeometry = new THREE.BufferGeometry().setFromPoints(
+      [[-bw, -bl], [bw, -bl], [bw, bl], [-bw, bl]].map(([x, y]) => new THREE.Vector3(x, y, 0)));
+    const outlineMaterial = new THREE.LineBasicMaterial({ color: 0xffffff, toneMapped: false });
+    const wheelAt = (i) => [i % 2 ? 1 : -1, i < 2 ? 1 : -1];
+    const panelWheels = [];
+    const panelFills = [];
+    for (let i = 0; i < 4; i++) {
+      const [sx, sy] = wheelAt(i);
+      panelWheels.push(panelMesh(wheelGeometry, flat(0x3cc84a), sx * PANEL_WHEEL.x, sy * PANEL_WHEEL.y, 0.2));
+      panelFills.push(panelMesh(fillGeometry, fillMaterial, sx * PANEL_BAR.x, sy * PANEL_WHEEL.y - bl, 0.2));
+      const outline = new THREE.LineLoop(outlineGeometry, outlineMaterial);
+      outline.position.set(sx * PANEL_BAR.x, sy * PANEL_WHEEL.y, 0.25);
+      panelScene.add(outline);
+    }
+    // A panel's text, on one canvas over the whole panel, at the renderer's pixels; write() clears it for new text,
+    // white, 11 px monospace, centred on its height.
+    const panelPixel = renderer.getPixelRatio();
+    function textLayer(scene) {
+      const canvas = document.createElement('canvas');
+      canvas.width = PANEL_WIDTH * panelPixel;
+      canvas.height = PANEL_HEIGHT * panelPixel;
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      panelMesh(panelPlane, new THREE.MeshBasicMaterial({ map: texture, transparent: true, toneMapped: false }),
+        0, 0, 0.5, scene);
+      const text = canvas.getContext('2d');
+      const write = () => {
+        text.clearRect(0, 0, canvas.width, canvas.height);
+        text.font = `${11 * panelPixel}px monospace`;
+        text.fillStyle = '#fff';
+        text.textBaseline = 'middle';
+        return text;
+      };
+      return { canvas, write, texture };
+    }
+    const { canvas: panelCanvas, write: writeTires, texture: panelTexture } = textLayer(panelScene);
+
+    // A tire's colour: blue one temperature window (its axle's tire_temp_window) or more under its axle's optimum
+    // (tire_optimum_temp), green at the optimum, red one window or more over it, blended in between.
+    const tireCold = new THREE.Color(0x2f7bff);
+    const tireOptimum = new THREE.Color(0x3cc84a);
+    const tireHot = new THREE.Color(0xff3b2f);
+    // What changes slowly, at the HUD's rate: the tires' colours from their temperatures, and their pressures (bar)
+    // and wear (% of the tread gone) as text.
+    function showTires() {
+      const temperatures = sim.vehicle_tire_temperatures(car);
+      const optimums = sim.vehicle_tire_optimum_temperatures(car);
+      const windows = sim.vehicle_tire_temperature_windows(car);
+      const pressures = sim.vehicle_tire_pressures(car);
+      const conditions = sim.vehicle_tire_conditions(car);
+      const scale = panelCanvas.width / (2 * PANEL_HALF_X);
+      const panelText = writeTires();
+      panelWheels.forEach((wheel, i) => {
+        const t = Math.min(Math.max((temperatures[i] - optimums[i]) / windows[i], -1), 1);
+        wheel.material.color.lerpColors(tireOptimum, t < 0 ? tireCold : tireHot, Math.abs(t));
+        const [sx, sy] = wheelAt(i);
+        panelText.textAlign = sx < 0 ? 'right' : 'left';
+        const x = (PANEL_HALF_X + sx * (PANEL_BAR.x + bw + 0.1)) * scale;
+        const y = (PANEL_HALF_Y - sy * PANEL_WHEEL.y) * scale;
+        panelText.fillText(`${pressures[i].toFixed(2)} bar`, x, y - 7 * panelPixel);
+        panelText.fillText(`wear ${((1 - conditions[i]) * 100).toFixed(0)}%`, x, y + 7 * panelPixel);
+      });
+      panelTexture.needsUpdate = true;
+    }
+
+    // The engine panel: on top the driven car's name and which axles its engine drives (FWD, RWD or AWD), from its
+    // prefab; under it its engine's full-throttle torque from idle to redline, from the Sim (sampled once per car,
+    // showEngineCurve), on a scale from 0 (or the curve's lowest, under 0 at the limiter) to its highest, and a
+    // vertical line at the engine's rpm; under the plot the torque now and at full throttle at this rpm (N·m), the
+    // speed, the rpm and the gear. The plot in metres, the text's lines in pixels from the top.
+    const ENGINE_PLOT = { left: -2.7, right: 2.7, bottom: -0.5, top: 2.05 };
+    const ENGINE_SAMPLES = 64;
+    const curvePoints = new THREE.BufferAttribute(new Float32Array(3 * ENGINE_SAMPLES), 3);
+    const curve = new THREE.Line(new THREE.BufferGeometry().setAttribute('position', curvePoints),
+      new THREE.LineBasicMaterial({ color: 0xffc040, toneMapped: false }));
+    curve.position.z = 0.2;
+    curve.frustumCulled = false;
+    engineScene.add(curve);
+    const rpmLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints(
+      [new THREE.Vector3(0, ENGINE_PLOT.bottom, 0), new THREE.Vector3(0, ENGINE_PLOT.top, 0)]), outlineMaterial);
+    rpmLine.position.z = 0.25;
+    engineScene.add(rpmLine);
+    const { write: writeEngine, texture: engineTexture } = textLayer(engineScene);
+    let carName = '';
+    let [idleRpm, redlineRpm] = [0, 1];
+    const plotX = (rpm) => ENGINE_PLOT.left +
+      (ENGINE_PLOT.right - ENGINE_PLOT.left) * Math.min(Math.max((rpm - idleRpm) / (redlineRpm - idleRpm), 0), 1);
+    function showEngineCurve() {
+      const { name, drivetrain } = prefabs[kind];
+      const [front, rear] = (drivetrain?.axles ?? []).map((a) => a.driven);
+      carName = `${name} ${front && rear ? 'AWD' : front ? 'FWD' : rear ? 'RWD' : ''}`.trim();
+      [idleRpm, redlineRpm] = sim.vehicle_engine_rpm_range(car);
+      const rpms = Array.from({ length: ENGINE_SAMPLES },
+        (_, i) => idleRpm + ((redlineRpm - idleRpm) * i) / (ENGINE_SAMPLES - 1));
+      const torques = rpms.map((rpm) => sim.vehicle_engine_full_torque(car, rpm));
+      const low = Math.min(0, ...torques);
+      const high = Math.max(...torques);
+      torques.forEach((t, i) => curvePoints.setXYZ(i, plotX(rpms[i]),
+        ENGINE_PLOT.bottom + ((ENGINE_PLOT.top - ENGINE_PLOT.bottom) * (t - low)) / (high - low), 0));
+      curvePoints.needsUpdate = true;
+    }
+    showEngineCurve();
+    // What changes slowly, at the HUD's rate: the text.
+    function showEngine() {
+      const rpm = sim.vehicle_engine_rpm(car);
+      const gear = sim.vehicle_gear(car);
+      const text = writeEngine();
+      const px = panelPixel;
+      text.textAlign = 'center';
+      text.font = `bold ${13 * px}px monospace`;
+      text.fillText(carName, (PANEL_WIDTH / 2) * px, 14 * px);
+      text.textAlign = 'left';
+      text.font = `${11 * px}px monospace`;
+      text.fillText(`torque ${sim.vehicle_engine_torque(car).toFixed(0).padStart(4)} N·m` +
+        ` (full ${sim.vehicle_engine_full_torque(car, rpm).toFixed(0)})`, 12 * px, 146 * px);
+      text.fillText(`speed ${(sim.vehicle_speed(car) * 3.6).toFixed(0).padStart(4)} km/h`, 12 * px, 164 * px);
+      text.fillText(`rpm   ${rpm.toFixed(0).padStart(4)}`, 12 * px, 180 * px);
+      text.fillText(`gear  ${gear < 0 ? 'R' : gear === 0 ? 'N' : gear}`, 12 * px, 196 * px);
+      engineTexture.needsUpdate = true;
+    }
+
+    // Each frame, after the main scene, if the panels are shown: the wheels turned to the steers drawn on the driven
+    // car's model (the frame's blend of its last two ticks'), the fills to the last tick's compressions, the rpm line
+    // to the last tick's rpm; then the tire panel drawn in the corner and the engine panel above it.
+    let panelsShown = true;
+    function drawPanel(scene, bottom) {
+      const left = window.innerWidth - PANEL_WIDTH - PANEL_MARGIN;
+      renderer.setViewport(left, bottom, PANEL_WIDTH, PANEL_HEIGHT);
+      renderer.setScissor(left, bottom, PANEL_WIDTH, PANEL_HEIGHT);
+      renderer.clearDepth();
+      renderer.render(scene, panelCamera);
+    }
+    function showPanel(blend) {
+      if (!panelsShown) return;
+      const { before, after } = views[car];
+      const compressions = sim.vehicle_wheel_compressions(car);
+      panelWheels.forEach((wheel, i) => (wheel.rotation.z = blend(before.steers[i], after.steers[i])));
+      panelFills.forEach((fill, i) => (fill.scale.y = compressions[i]));
+      rpmLine.position.x = plotX(sim.vehicle_engine_rpm(car));
+      renderer.setScissorTest(true);
+      renderer.autoClear = false;
+      drawPanel(panelScene, PANEL_MARGIN);
+      drawPanel(engineScene, 2 * PANEL_MARGIN + PANEL_HEIGHT);
+      renderer.autoClear = true;
+      renderer.setScissorTest(false);
+      renderer.setViewport(0, 0, window.innerWidth, window.innerHeight);
+    }
+
+    const afterAt = new THREE.Vector3();
+    const beforeTurn = new THREE.Quaternion();
+    const afterTurn = new THREE.Quaternion();
+
+    // Online (net.js): "Play Online" connects to the region chosen and joins a random room or creates one; this car is
+    // this player's car there, as it is, and the other players' cars come and go with them. "Disconnect" takes theirs
+    // away and this one drives on offline. The region list is "best" (the name server picks) and every region the name
+    // server offers this app id: from the cookie `regions`, which also keeps the one chosen; with no cookie, the name
+    // server is asked on load (no room, no car); every "Play Online" asks again. If going online fails, the display
+    // says why.
+    const play = document.getElementById('play');
+    const region = document.getElementById('region');
+    function showOnline() {
+      play.textContent = isConnecting() ? 'Connecting' : isOnline() ? 'Disconnect' : 'Play Online';
+      play.disabled = isConnecting();
+      region.hidden = isOnline() || isConnecting();
+    }
+    // A year. On https (itch.io shows the page in a frame of another site) only a cookie that allows that is kept.
+    function saveRegions(codes) {
+      const value = encodeURIComponent(JSON.stringify({ codes, chosen: region.value }));
+      const https = location.protocol === 'https:' ? '; SameSite=None; Secure; Partitioned' : '';
+      document.cookie = `regions=${value}; max-age=31536000${https}`;
+    }
+    let regionCodes = [];
+    function fillRegions(codes, chosen = region.value) {
+      regionCodes = codes;
+      region.replaceChildren(...['', ...codes].map((code) => new Option(code || 'best', code)));
+      region.value = codes.includes(chosen) ? chosen : '';
+      saveRegions(codes);
+    }
+    const saved = document.cookie.split('; ').find((c) => c.startsWith('regions='));
+    const appIdSet = checkAppId();
+    if (saved) {
+      const { codes, chosen } = JSON.parse(decodeURIComponent(saved.slice('regions='.length)));
+      fillRegions(codes, chosen);
+    } else if (appIdSet) {
+      listRegions().then((codes) => fillRegions(codes), (e) => console.error('Regions:', e));
+    }
+    // The keys drive the car: neither control keeps the focus.
+    region.addEventListener('change', () => {
+      saveRegions(regionCodes);
+      region.blur();
+    });
+    play.addEventListener('click', () => {
+      play.blur();
+      if (isOnline()) {
+        goOffline().finally(showOnline);
+      } else {
+        const going = goOnline({
+          sim,
+          car,
+          model: kind,
+          setups,
+          region: region.value,
+          onRegions: fillRegions,
+          onAdd: (v, k) => startSound(views[views.push(carView(v, k)) - 1]),
+          // Its meshes leave the scene and its sounds stop. Nothing is disposed: their geometries and materials are the
+          // model's, which the other cars use and the next one will. The cars after it move down one, this player's
+          // too.
+          onRemove: (v) => {
+            const [view] = views.splice(v, 1);
+            view.body.removeFromParent();
+            stopSound(view);
+            if (car > v) car--;
+          },
+          // A teleport: drawn where it was put, without blending from its last place (see the ticks below).
+          onSnap: (v) => (views[v].snap = true),
+        });
+        going.catch((e) => console.error('Play Online:', e)).finally(showOnline);
+      }
+      showOnline();
+    });
+    window.addEventListener('pagehide', () => goOffline());
+
+    // V: the next car where this one is, 0.5 m higher and turned only to its heading, at rest. This car leaves the Sim
+    // and the scene (nothing disposed) and its sounds stop, the next one is added, the camera snaps to it and its
+    // sounds play. Online, this player's networked car is despawned and one spawned for the next, so the other players
+    // see the same switch (net.js).
+    let snapCamera = false;
+    const yaw = new THREE.Euler(0, 0, 0, 'YXZ');
+    function nextCar() {
+      const [x, y, z, qx, qy, qz, qw] = sim.vehicle_pose(car);
+      // The heading: the Y of the YXZ Euler angles.
+      const half = yaw.setFromQuaternion(new THREE.Quaternion(qx, qy, qz, qw)).y / 2;
+      const [view] = views.splice(car, 1);
+      view.body.removeFromParent();
+      stopSound(view);
+      sim.remove_vehicle(car);
+      vehicleRemoved(car);
+      kind = (kind + 1) % prefabs.length;
+      car = addCar(x, y + 0.5, z, 0, Math.sin(half), 0, Math.cos(half));
+      views.push(carView(car, kind));
+      switchedCar(car, kind);
+      showEngineCurve();
+      snapCamera = true;
+      startSound(views[car]);
+    }
+
+    // Every car's sounds (sound.js), the other players' too. Browsers start audio only after a user gesture: the audio
+    // starts on the first key press or click on the page, and the files load then; a car there before that starts its
+    // sounds with it. A car's sounds start when it comes (a switch, another player) and stop when it goes.
+    let audio = null;
+    function startSound(view) {
+      if (!audio) return;
+      const wanted = {};
+      view.soundWanted = wanted;
+      carSound(audio, prefabs[view.kind], document.baseURI)
+        .then((started) => {
+          if (view.soundWanted === wanted) view.sound = started;
+          else started.stop();
+        })
+        .catch((e) => console.error('The car sounds did not load:', e));
+    }
+    function stopSound(view) {
+      view.soundWanted = null;
+      view.sound?.stop();
+      view.sound = null;
+    }
+    const firstGesture = () => {
+      if (audio) return;
+      audio = new AudioContext();
+      views.forEach(startSound);
+    };
+    window.addEventListener('keydown', firstGesture);
+    window.addEventListener('pointerdown', firstGesture);
+    // After a tick: the sounds read the engine, the inputs and the wheels each physics tick. Another
+    // player's car plays what its player sent, at the moment of its pose (net.js).
+    function playSounds(dt) {
+      views.forEach(({ sound }, v) => {
+        if (!sound) return;
+        const heard = v !== car ? remoteSound(v) : {
+          rpm: sim.vehicle_engine_rpm(car),
+          throttle: sim.vehicle_input(car)[0],
+          shifting: sim.vehicle_shifting(car),
+          speed: sim.vehicle_speed(car),
+          ...worstSlip(sim.vehicle_wheel_grounded(car), sim.vehicle_wheel_slips(car), sim.vehicle_wheel_surfaces(car)),
+        };
+        if (heard) sound.update(dt, heard);
+      });
+    }
+    // Each frame, as drawn: the listener is at the driven car's aim (its prefab's fx.aim), turned as the camera, and
+    // every car is heard from there at its origin.
+    const listenerAt = new THREE.Vector3();
+    const listenerRight = new THREE.Vector3();
+    const listenerForward = new THREE.Vector3();
+    function hearSounds() {
+      const { body } = views[car];
+      listenerAt.fromArray(prefabs[kind].fx.aim).applyQuaternion(body.quaternion).add(body.position);
+      listenerRight.set(1, 0, 0).applyQuaternion(camera.quaternion);
+      listenerForward.set(0, 0, -1).applyQuaternion(camera.quaternion);
+      const listener = {
+        position: listenerAt.toArray(),
+        right: listenerRight.toArray(),
+        forward: listenerForward.toArray(),
+      };
+      for (const { sound, body: at } of views) sound?.hear(at.position.toArray(), listener);
+    }
+
+    // Step the world at its tick rate (sim.set_tick_rate), whatever the frame rate, with the keys' input and the
+    // other players' cars placed before every tick. Frame times come from the frames' own timestamps only
+    // (performance.now() is another clock).
+    let last = null;
+    let pending = 0;
+    renderer.setAnimationLoop((now) => {
+      const first = last === null;
+      const frame = first ? 0 : (now - last) / 1000;
+      last = now;
+      const dt = Math.min(frame, 0.25);
+      pending += dt;
+      const tick = 1 / sim.tick_rate();
+      let ticks = 0;
+      while (pending >= tick) {
+        const steer = held('KeyA', 'ArrowLeft') - held('KeyD', 'ArrowRight');
+        sim.set_vehicle_input(car, held('KeyW', 'ArrowUp'), held('KeyS', 'ArrowDown'), steer, keys.has('Space') ? 1 : 0);
+        // This tick ends pending - tick before now.
+        placeRemotes(pending - tick);
+        sim.step();
+        pending -= tick;
+        ticks++;
+        playSounds(tick);
+        views.forEach((view, v) => {
+          view.before = view.after;
+          view.after = readTick(v);
+          if (view.snap) view.before = view.after;
+          view.snap = false;
+        });
+        // Fallen off the map (the ground's lowest point is y -0.55): back at its start, as R.
+        if (views[car].after.pose[1] < -2) place(start());
+      }
+
+      // The share of the next tick already elapsed: 0 draws the tick before the last, 1 the last.
+      const a = pending / tick;
+      const blend = (x, y) => x + (y - x) * a;
+      views.forEach(({ body, wheels, spins, before, after }, v) => {
+        body.position.fromArray(before.pose).lerp(afterAt.fromArray(after.pose), a);
+        body.quaternion.slerpQuaternions(beforeTurn.fromArray(before.pose, 3), afterTurn.fromArray(after.pose, 3), a);
+        // Each wheel at its hub, steered about Y, then spun about X; rolling forward (-Z) is a negative turn about X.
+        // The spin adds up the last tick's rotational speed over frame time.
+        const omegas = sim.vehicle_wheel_omegas(v);
+        wheels.forEach((wheel, i) => {
+          spins[i] = (spins[i] - omegas[i] * dt) % (2 * Math.PI);
+          const hub = (k) => blend(before.hubs[3 * i + k], after.hubs[3 * i + k]);
+          wheel.position.set(hub(0), hub(1), hub(2));
+          const steer = blend(before.steers[i], after.steers[i]);
+          wheel.quaternion.setFromAxisAngle(up, steer).multiply(spinTurn.setFromAxisAngle(side, spins[i]));
+        });
+      });
+      carAt.copy(views[car].body.position);
+      placeCamera(first || snapCamera ? 1 : 1 - Math.exp(-4 * dt));
+      snapCamera = false;
+      hearSounds();
+      if (!first) countFrame(frame, ticks);
+      hudWait -= dt;
+      if (hudWait <= 0) {
+        hudWait = 0.25;
+        showHud();
+        showTires();
+        showEngine();
+        showOnline();
+      }
+      renderer.render(scene, camera);
+      showPanel(blend);
+    });
+  </script>
+</body>
+</html>

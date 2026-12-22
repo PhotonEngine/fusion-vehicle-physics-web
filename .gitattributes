@@ -1,0 +1,11 @@
+# These always keep LF line endings, also with `core.autocrlf=true`.
+*.md       text eol=lf
+*.py       text eol=lf
+
+# Binaries: never touch.
+*.glb      binary
+*.png      binary
+*.jpg      binary
+*.ogg      binary
+*.wav      binary
+*.gif      binary
